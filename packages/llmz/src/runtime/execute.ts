@@ -6,6 +6,7 @@ import { Context, Iteration } from '../context.js'
 import { _CustomModelClient } from '../custom-client.js'
 import { CognitiveError, LoopExceededError, ThinkSignal } from '../errors.js'
 import { createJsxComponent } from '../jsx.js'
+import { getSavedResultVariables } from '../prompts/result-budget.js'
 import { ErrorExecutionResult, ExecutionResult, PartialExecutionResult, SuccessExecutionResult } from '../result.js'
 import { Snapshot } from '../snapshots.js'
 import { cleanStackTrace } from '../stack-traces.js'
@@ -59,6 +60,7 @@ const executeContextInternal = async (props: ExecutionProps): Promise<ExecutionR
     loop: props.options?.loop,
     timeout: props.options?.timeout,
     maxTokens: props.options?.maxTokens,
+    maxResultChars: props.options?.maxResultChars,
     maxTimeToFirstToken: props.options?.maxTimeToFirstToken,
     midStreamFallback: props.options?.midStreamFallback,
     transcriptionModel: props.options?.transcriptionModel,
@@ -478,5 +480,8 @@ const executeIteration = async ({
     controller,
     startedAt,
     onExit,
+    savedResultVariables: getSavedResultVariables(ctx.iterations.slice(0, -1)),
+    canDeferExit: ctx.iterations.length < ctx.loop,
+    maxResultChars: ctx.maxResultChars,
   })
 }

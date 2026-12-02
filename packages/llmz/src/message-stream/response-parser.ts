@@ -3,11 +3,21 @@ import { hasTopLevelReturn } from '../compiler/index.js'
 import { StreamingMessageParser } from './parser.js'
 import type { Diagnostic, MessageStreamEvent, ParsedItem } from './types.js'
 
+/**
+ * Text a model may write before ■start. Some models stream junk for minutes
+ * without ever opening the envelope; past this many characters, give up.
+ */
+export const MAX_PREAMBLE_LENGTH = 8_000
+
+/** Text a model may write after ■end before the rest of its stream is ignored. */
+export const MAX_TRAILER_LENGTH = 2_000
+
 /** One wire format: a complete ■start … ■end envelope containing valid blocks. */
 export class ResponseParser {
   private _parser = new StreamingMessageParser()
   private _mode: 'detect' | 'framed' = 'detect'
   private _discardPrefixLine = false
+  private _discardedLine = ''
   private _prefixDiagnostics: Diagnostic[] = []
   private _prefix = ''
   private _boundary = ''
@@ -15,9 +25,21 @@ export class ResponseParser {
   private _finished = false
   private _failure: Diagnostic | undefined
   private _trailer = ''
+  private _preambleLength = 0
 
   public get framed(): boolean {
     return this._mode === 'framed'
+  }
+
+  /** Whether ■end was received. Later text is only kept as a diagnostic. */
+  public get closed(): boolean {
+    return this._closed
+  }
+
+  /** The model is writing junk past either boundary: stop reading the stream. */
+  public get done(): boolean {
+    if (this._closed) return this._trailer.length > MAX_TRAILER_LENGTH
+    return this._mode === 'detect' && this._preambleLength > MAX_PREAMBLE_LENGTH
   }
 
   public get valid(): boolean {
@@ -46,9 +68,15 @@ export class ResponseParser {
       forward = ''
     }
     for (const char of chunk) {
+      if (this._closed) {
+        this._trailer += char
+        continue
+      }
+      if (this.done) continue
       if (this._mode === 'detect') {
+        this._preambleLength++
         if (this._discardPrefixLine) {
-          if (char === '\n') this._discardPrefixLine = false
+          this._discardPrefixChar(char)
           continue
         }
         if (!this._prefix && /\s/.test(char)) continue
@@ -65,20 +93,17 @@ export class ResponseParser {
           !/^■start[ \t\r]*$/.test(this._prefix) &&
           !/^"{1,3}[ \t\r]*$/.test(this._prefix)
         ) {
-          // Ignore everything before a standalone start marker, including apparent
+          // Ignore everything before a start marker that ends a line, including apparent
           // send/run blocks in a thinking preamble. Never feed it to the block parser.
           if (!this._prefixDiagnostics.length) {
             const diagnostic: Diagnostic = { code: 'unexpected-text', message: 'Discarded text before ■start' }
             this._prefixDiagnostics.push(diagnostic)
             events.push({ type: 'diagnostic', diagnostic })
           }
+          this._discardedLine = char !== '\n' ? this._prefix : ''
           this._prefix = ''
           this._discardPrefixLine = char !== '\n'
         }
-        continue
-      }
-      if (this._closed) {
-        this._trailer += char
         continue
       }
       if (this._boundary || char === '■') {
@@ -102,12 +127,24 @@ export class ResponseParser {
     return events
   }
 
+  /** A discarded line ends at its newline; one that ends with the start marker opens the envelope. */
+  private _discardPrefixChar(char: string): void {
+    if (char !== '\n') {
+      this._discardedLine += char
+      return
+    }
+    this._discardPrefixLine = false
+    if (this._discardedLine.trimEnd().endsWith('■start')) this._mode = 'framed'
+    this._discardedLine = ''
+  }
+
   public finish(stopReason?: StopReason): MessageStreamEvent[] {
     if (this._finished) return []
     this._finished = true
     const events: MessageStreamEvent[] = []
     if (this._mode === 'detect') {
-      if (this._prefix.trim() === '■start') this._mode = 'framed'
+      if (this.done) this._fail(`Missing ■start: no response envelope within ${MAX_PREAMBLE_LENGTH} characters`)
+      else if (this._prefix.trim() === '■start') this._mode = 'framed'
       else this._fail('Missing ■start: every response must begin with the response envelope')
       this._prefix = ''
     }

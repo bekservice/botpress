@@ -1,6 +1,6 @@
 import { Models, SttModels } from '@botpress/cognitive'
 import { z } from '@bpinternal/zui'
-import { cloneDeep, isPlainObject } from 'lodash-es'
+import { cloneDeep, isPlainObject, omit } from 'lodash-es'
 import { ulid } from 'ulid'
 import { Chat } from './chat.js'
 import { assertValidComponent, Component } from './component.js'
@@ -14,12 +14,13 @@ import { ObjectInstance } from './objects.js'
 import { DualModePrompt } from './prompts/dual-modes.js'
 import { summarizeIterations } from './prompts/execution-history.js'
 import { LLMzPrompts, ParsedNext, ParsedSend, Prompt } from './prompts/prompt.js'
+import { getSavedResultVariables, getToolCalls, MAX_RESULT_CHARS } from './prompts/result-budget.js'
 import { Snapshot } from './snapshots.js'
 import { Tool } from './tool.js'
 import { Transcript, TranscriptArray } from './transcript.js'
 import { stripTruncationTags, wrapContent } from './truncator.js'
 import { ObjectMutation, Serializable, Trace } from './types.js'
-import { getErrorMessage, getTokenizer } from './utils.js'
+import { getTokenizer } from './utils.js'
 
 /**
  * Tokenizer-measured size of each part of the prompt, before truncation.
@@ -123,6 +124,12 @@ export namespace IterationStatuses {
       metadata?: Record<string, unknown>
       /** A tool paused execution; it did not finish or return normally. */
       interrupted?: boolean
+      /** The returned value was too large to show; the next code run reads it from this variable. */
+      fullValueVariable?: string
+      /** An exit written alongside the code was held back until the model checks it against the results. */
+      heldExit?: string
+      /** With a held exit: the code run's tool calls, in full, for the next code run to read. */
+      toolCallsVariable?: string
     }
   }
 
@@ -452,12 +459,21 @@ export class Iteration implements Serializable<Iteration.JSON> {
    */
   public tokens?: TokenUsage
 
+  /** Provider input tokens per local token on this iteration's request, when the provider reported its own usage */
+  public providerTokenRatio?: number
+
   public started_ts: number
   public ended_ts?: number
 
   public status: IterationStatus
 
   private _mutations: Map<string, ObjectMutation>
+
+  /**
+   * The messages as built, after any onIterationStart changes, while `messages` becomes what was sent. Sent messages
+   * have no truncation tags, so the next iteration builds on these to keep older messages truncatable
+   */
+  public builtMessages?: LLMzPrompts.Message[]
 
   public get mutations() {
     return [...this._mutations.values()]
@@ -690,6 +706,8 @@ export class Context implements Serializable<Context.JSON> {
    * `min(maxTokens, model's max input tokens)`.
    */
   public maxTokens?: number
+  /** Largest code result shown to the model, in characters; a larger one is previewed and kept in `lastResult`. */
+  public maxResultChars: number = MAX_RESULT_CHARS
   /**
    * Maximum time to wait for the first streamed token, in milliseconds,
    * before the cognitive service falls back to the next model/provider.
@@ -713,6 +731,9 @@ export class Context implements Serializable<Context.JSON> {
 
   // Keep the latest message without its per-request state so old budgets never enter history.
   private _lastMessageWithoutExecutionState?: LLMzPrompts.Message
+  // Between the first and last iterations the state is its own last message, so earlier messages are never edited
+  // and providers can keep caching the prompt. It is also dropped from history
+  private _executionStateMessage?: LLMzPrompts.Message
 
   public iteration: number = 0
   public iterations: Iteration[]
@@ -853,13 +874,19 @@ export class Context implements Serializable<Context.JSON> {
 
     const { message: systemMessage, parts } = await this.version.getSystemMessage(promptProps)
     const previousLastMessage = this._lastMessageWithoutExecutionState
+    const previousStateMessage = this._executionStateMessage
+    // On the first and last iterations the state stays in the latest message, where it reads as part of the task
+    const current = this.iterations.length + 1
+    const stateInLatestMessage = current === 1 || current >= this.loop
     const withParts = (messages: LLMzPrompts.Message[]) => {
       const last = messages.at(-1)!
-      this._lastMessageWithoutExecutionState = last
-
       const state = this.version.getExecutionState?.(promptProps) ?? ''
+      this._lastMessageWithoutExecutionState = stateInLatestMessage ? last : undefined
+      this._executionStateMessage = state && !stateInLatestMessage ? { role: 'user', content: state.trim() } : undefined
 
-      if (state) {
+      if (this._executionStateMessage) {
+        messages.push(this._executionStateMessage)
+      } else if (state) {
         messages[messages.length - 1] = Array.isArray(last.content)
           ? { ...last, content: [...last.content, { type: 'text', text: state.trim() }] }
           : { ...last, content: (last.content ?? '') + state }
@@ -886,16 +913,20 @@ export class Context implements Serializable<Context.JSON> {
       ])
     }
 
-    // TODO: truncate messages when too many / too long...
-    // this can't work with loop = 100 for example
-    // so we need to summarize the messages / situation and variables as we go
-    // probably we need to check if max tokens is 75% reached and then summarize messages and variables if needed
+    // TODO: with many iterations (e.g. loop = 100) the history still grows, even truncated
+    // summarize the messages / situation and variables as we go, e.g. once 75% of max tokens is reached
 
     if (!lastIteration) {
       return withParts([systemMessage, await this.version.getInitialUserMessage(promptProps)])
     }
 
-    const history = lastIteration.messages.slice()
+    // Matched by content, since an onIterationStart hook may have replaced the messages with copies
+    const history = (lastIteration.builtMessages ?? lastIteration.messages).filter(
+      (message) =>
+        !previousStateMessage ||
+        message.role !== previousStateMessage.role ||
+        message.content !== previousStateMessage.content
+    )
     if (previousLastMessage) {
       history[history.length - 1] = previousLastMessage
     }
@@ -915,6 +946,10 @@ export class Context implements Serializable<Context.JSON> {
           variables: lastIteration.status.thinking_requested.variables,
           interrupted: lastIteration.status.thinking_requested.interrupted,
           discardedMessages: lastIteration.llm?.diagnostics?.some((diagnostic) => diagnostic.code === 'send-after-run'),
+          fullValueVariable: lastIteration.status.thinking_requested.fullValueVariable,
+          maxResultChars: this.maxResultChars,
+          toolCalls: lastIteration.status.thinking_requested.heldExit ? getToolCalls(lastIteration) : undefined,
+          toolCallsVariable: lastIteration.status.thinking_requested.toolCallsVariable,
         }),
       ])
     }
@@ -932,15 +967,8 @@ export class Context implements Serializable<Context.JSON> {
             ? `■next=${lastIteration.next.name} ${JSON.stringify(lastIteration.next.props)}`
             : (lastIteration.code ?? '// No code generated'),
           message: `Invalid ■next block (${lastIteration.status.exit_error.exit}): ${lastIteration.status.exit_error.message}`,
-          variables: lastIteration.variables,
-          toolCalls: lastIteration.traces
-            .filter((trace) => trace.type === 'tool_call')
-            .map((trace) => ({
-              tool: trace.tool_name,
-              input: trace.input,
-              success: trace.success,
-              ...(trace.success ? { output: trace.output } : { error: getErrorMessage(trace.error) }),
-            })),
+          variables: omit(lastIteration.variables, getSavedResultVariables(this.iterations)),
+          toolCalls: getToolCalls(lastIteration),
         }),
       ])
     }
@@ -969,15 +997,8 @@ export class Context implements Serializable<Context.JSON> {
         },
         await this.version.getCodeExecutionErrorMessage({
           isChatEnabled: parameters.components.length > 0,
-          variables: lastIteration.variables,
-          toolCalls: lastIteration.traces
-            .filter((trace) => trace.type === 'tool_call')
-            .map((trace) => ({
-              tool: trace.tool_name,
-              input: trace.input,
-              success: trace.success,
-              ...(trace.success ? { output: trace.output } : { error: getErrorMessage(trace.error) }),
-            })),
+          variables: omit(lastIteration.variables, getSavedResultVariables(this.iterations)),
+          toolCalls: getToolCalls(lastIteration),
           message: lastIteration.status.execution_error.message,
           stacktrace: lastIteration.status.execution_error.stack,
         }),
@@ -1128,6 +1149,7 @@ export class Context implements Serializable<Context.JSON> {
     snapshot?: Snapshot
     timeout?: number
     maxTokens?: number
+    maxResultChars?: number
     maxTimeToFirstToken?: number
     midStreamFallback?: boolean
     transcriptionModel?: SttModels
@@ -1149,6 +1171,7 @@ export class Context implements Serializable<Context.JSON> {
     this.metadata = props.metadata ?? {}
     this.snapshot = props.snapshot
     this.maxTokens = props.maxTokens
+    this.maxResultChars = props.maxResultChars ?? MAX_RESULT_CHARS
     this.maxTimeToFirstToken = props.maxTimeToFirstToken
     this.midStreamFallback = props.midStreamFallback
     this.transcriptionModel = props.transcriptionModel
@@ -1159,6 +1182,10 @@ export class Context implements Serializable<Context.JSON> {
 
     if (this.maxTokens !== undefined && (!Number.isFinite(this.maxTokens) || this.maxTokens < 1)) {
       throw new Error('Invalid maxTokens. Expected a positive number.')
+    }
+
+    if (!Number.isFinite(this.maxResultChars) || this.maxResultChars < 1) {
+      throw new Error('Invalid maxResultChars. Expected a positive number.')
     }
 
     if (

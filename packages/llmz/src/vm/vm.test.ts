@@ -3,7 +3,7 @@ import { afterEach, assert, describe, expect, it, vi } from 'vitest'
 import { CodeExecutionError, InvalidCodeError, VMSignal } from '../errors.js'
 import { Trace, Traces } from '../types.js'
 import { NodeDriver } from './drivers/node.js'
-import { QuickJSDriver } from './drivers/quickjs.js'
+import { loadQuickJSModule, QuickJSDriver } from './drivers/quickjs.js'
 import { runAsyncFunction } from './index.js'
 
 describe('llmz/vm', () => {
@@ -1041,6 +1041,131 @@ return {
       expect(result.success).toBe(false)
       expect(result.error).toMatchInlineSnapshot(`[CodeExecutionError: This operation was aborted]`)
       expect(called).toBe(false)
+    })
+
+    it('timing out a busy loop returns an error', async () => {
+      const result = await runAsyncFunction(
+        {},
+        `const end = Date.now() + 2000; while (Date.now() < end) {}`,
+        [],
+        null,
+        200
+      )
+
+      expect(result.success).toBe(false)
+      expect(result.error).toBeInstanceOf(CodeExecutionError)
+      expect(result.error?.message).toContain('Code execution timed out after 200ms')
+    })
+
+    // A pattern with many `[^"]*` groups backtracks for minutes on a long string; QuickJS must still stop it
+    const catastrophicRegex = `
+      const page = ('row "' + 'a b c d e f g h '.repeat(40) + '" ').repeat(50)
+      return page.match(/row "[^"]* ([^"]*) [^"]* [^"]* [^"]* [^"]* [^"]* [^"]* [^"]* 100\\.0000 /g)
+    `
+    // Only QuickJS enforces the timeout; on the node driver this regex would block the test worker for minutes
+    const runOnQuickJS = async (context: Record<string, unknown>, code: string) => {
+      vi.stubEnv('USE_QUICKJS', 'true')
+      await loadQuickJSModule()
+      vi.spyOn(NodeDriver.prototype, 'execute').mockRejectedValue(new Error('This test must run on the QuickJS driver'))
+      return runAsyncFunction(context, code, [], null, 200)
+    }
+
+    it('timing out a catastrophic regex returns an error', async () => {
+      const result = await runOnQuickJS({}, catastrophicRegex)
+
+      expect(result.success).toBe(false)
+      expect(result.error?.message).toContain('Code execution timed out after 200ms')
+    })
+
+    it('timing out a catastrophic regex after a tool call returns an error', async () => {
+      const result = await runOnQuickJS({ fetchPage: async () => 'ok' }, `await fetchPage()\n${catastrophicRegex}`)
+
+      expect(result.success).toBe(false)
+      expect(result.error?.message).toContain('Code execution timed out after 200ms')
+    })
+
+    it('timing out keeps the changes made before the timeout', async () => {
+      const context = {
+        count: 0,
+        slowFn: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 300))
+        },
+      }
+      const code = `
+      count = 5
+      await slowFn()
+      for (let i = 0; i < 50; i++) {
+        let s = ''
+        for (let j = 0; j < 20000; j++) s += j
+      }
+      return 'done'
+      `
+
+      const result = await runAsyncFunction(context, code, [], null, 200)
+
+      expect(result.success).toBe(false)
+      expect(result.error?.message).toContain('Code execution timed out after 200ms')
+      expect(context.count).toBe(5)
+    })
+
+    it('timing out after a slow tool returns an error instead of skipping the rest', async () => {
+      const writes: number[] = []
+      const code = `
+      await slowFn()
+      for (let i = 0; i < 50; i++) {
+        let s = ''
+        for (let j = 0; j < 20000; j++) s += j
+        await write(i)
+      }
+      return 'done'
+      `
+
+      const result = await runAsyncFunction(
+        {
+          slowFn: async () => {
+            await new Promise((resolve) => setTimeout(resolve, 300))
+          },
+          write: async (i: number) => {
+            writes.push(i)
+          },
+        },
+        code,
+        [],
+        null,
+        200
+      )
+
+      expect(result.success).toBe(false)
+      expect(result.error?.message).toContain('Code execution timed out after 200ms')
+      expect(writes.length).toBeLessThan(50)
+    })
+
+    it('code that finishes after a slow tool is not reported as timed out', async () => {
+      const context: Record<string, unknown> = {
+        slowFn: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 300))
+        },
+      }
+      for (let i = 0; i < 20_000; i++) context[`v${i}`] = i
+
+      const result = await runAsyncFunction(context, `v0 = 99; await slowFn(); return 'done'`, [], null, 200)
+
+      assert(result.success)
+      expect(result.return_value).toBe('done')
+      expect(context.v0).toBe(99)
+    })
+
+    it('code that finishes before the timeout still succeeds', async () => {
+      const result = await runAsyncFunction(
+        {},
+        `let n = 0; for (let i = 0; i < 1000; i++) n += i; return n`,
+        [],
+        null,
+        5_000
+      )
+
+      assert(result.success)
+      expect(result.return_value).toBe(499500)
     })
   })
 })

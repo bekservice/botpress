@@ -6,6 +6,7 @@ import { Response } from '../response'
 import { getTokenizer } from '../tokenizer'
 import { fastHash, stringify, takeUntilTokens } from '../utils'
 import { Zai } from '../zai'
+import { classifyYesNo, fitsClassifier, percent } from './classifier'
 import { PROMPT_INPUT_BUFFER } from './constants'
 
 const _Example = z.object({
@@ -180,6 +181,40 @@ const check = async (
     return { explanation: exactMatch.explanation ?? '', value: exactMatch.output }
   }
 
+  // The classifier cannot learn from examples: with expert examples, the LLM (which reads them) decides
+  const rawInput = stringify(input)
+  if (ctx.usesClassifier && !examples.length && !options.examples.length && fitsClassifier(rawInput, condition)) {
+    const answer = await classifyYesNo(ctx, {
+      input: rawInput,
+      question: `Is this condition true for the text? Condition: ${condition}`,
+      model: ctx.classifier,
+      priority: ctx.priority,
+    })
+
+    if (answer && answer.value !== null) {
+      const explanation = `Classifier ${answer.model}: the condition is ${answer.value ? 'true' : 'false'} (${percent(answer.pYes)} probability that it is true).`
+      if (taskId && ctx.adapter && !ctx.controller.signal.aborted) {
+        await ctx.adapter.saveExample({
+          key: Key,
+          taskType,
+          taskId,
+          input: inputAsString,
+          instructions: condition,
+          metadata: {
+            cost: { input: answer.cost, output: 0 },
+            latency: answer.latency,
+            model: answer.model,
+            tokens: answer.tokens,
+          },
+          output: answer.value,
+          explanation,
+        })
+      }
+      return { value: answer.value, explanation }
+    }
+    // Classifier unavailable or not confident: the LLM decides
+  }
+
   const defaultExamples = [
     {
       input: '50 Cent',
@@ -277,28 +312,38 @@ In your "Analysis", please refer to the Expert Examples # to justify your decisi
       },
     ],
     transform: (text) => {
-      const hasTrue = text.includes(TRUE)
-      const hasFalse = text.includes(FALSE)
+      const output = text ?? ''
+      const hasTrue = output.includes(TRUE)
+      const hasFalse = output.includes(FALSE)
+      let finalAnswer: boolean
 
-      if (!hasTrue && !hasFalse) {
-        throw new Error(`The model did not return a valid answer. The response was: ${text}`)
+      if (hasTrue && hasFalse) {
+        // If both TRUE and FALSE are present, we need to check which one was answered last
+        finalAnswer = output.lastIndexOf(TRUE) > output.lastIndexOf(FALSE)
+      } else if (hasTrue || hasFalse) {
+        finalAnswer = hasTrue
+      } else {
+        // Tolerate variants of the markers: "■true■", "■TRUE" (closing ■ dropped) or a bare "Final Answer: TRUE"
+        const variant = [
+          ...output.matchAll(/■\s*(TRUE|FALSE)\s*■?/gi),
+          ...output.matchAll(/Final Answer\s*:\s*[*_`"']*\s*(TRUE|FALSE)\b/gi),
+        ].sort((a, b) => a.index! - b.index!)
+        const last = variant[variant.length - 1]
+        if (!last) {
+          throw new Error(
+            `The response did not end with a valid answer${output.trim() ? '' : ' (it was empty)'}. After your analysis, answer with exactly "Final Answer: ${TRUE}" or "Final Answer: ${FALSE}", then ${END}.`
+          )
+        }
+        finalAnswer = last[1]!.toUpperCase() === 'TRUE'
       }
 
-      let finalAnswer: boolean
-      const explanation = text
+      const explanation = output
         .replace(TRUE, '')
         .replace(FALSE, '')
         .replace(END, '')
         .replace('Final Answer:', '')
         .replace('Analysis:', '')
         .trim()
-
-      if (hasTrue && hasFalse) {
-        // If both TRUE and FALSE are present, we need to check which one was answered last
-        finalAnswer = text.lastIndexOf(TRUE) > text.lastIndexOf(FALSE)
-      } else {
-        finalAnswer = hasTrue
-      }
 
       return { finalAnswer, explanation: explanation.trim() }
     },
@@ -348,15 +393,7 @@ Zai.prototype.check = function (
 > {
   const options = _Options.parse(_options ?? {}) as Options
 
-  const context = new ZaiContext({
-    client: this.client,
-    modelId: this.Model,
-    taskId: this.taskId,
-    taskType: 'zai.check',
-    adapter: this.adapter,
-    memoizer: this._resolveMemoizer(),
-    metadata: this.metadata,
-  })
+  const context = this._context('zai.check')
 
   return new Response<
     {

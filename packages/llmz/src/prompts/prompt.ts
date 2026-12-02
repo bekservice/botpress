@@ -103,6 +103,14 @@ export namespace LLMzPrompts {
     variables: unknown
     /** Messages generated after returning code were suppressed before delivery. */
     discardedMessages?: boolean
+    /** Names the code variable that holds the full returned value when it is too large to show. */
+    fullValueVariable?: string
+    /** Largest code result shown, in characters; defaults to MAX_RESULT_CHARS */
+    maxResultChars?: number
+    /** Tool calls of the code run, shown when an exit written alongside that code was held back. */
+    toolCalls?: unknown
+    /** Variable holding those tool calls in full, for the next code run */
+    toolCallsVariable?: string
   }
 
   export type SnapshotResolvedProps = {
@@ -115,7 +123,10 @@ export namespace LLMzPrompts {
 }
 
 export type Prompt = {
-  /** Current execution state appended to the final input message, never retained in history. */
+  /**
+   * Current execution state, never retained in history. Appended to the final input message on the first and last
+   * iterations, and sent as its own last message in between so earlier messages stay unchanged for prompt caching.
+   */
   getExecutionState?: (props: LLMzPrompts.InitialStateProps) => string
   getSystemMessage: (props: LLMzPrompts.InitialStateProps) => Promise<LLMzPrompts.SystemMessage>
   getInitialUserMessage: (props: LLMzPrompts.InitialStateProps) => Promise<LLMzPrompts.Message>

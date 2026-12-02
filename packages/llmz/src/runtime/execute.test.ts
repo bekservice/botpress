@@ -1,14 +1,21 @@
-import { CognitiveMetadata, CognitiveResponse, CognitiveStreamChunk, Model } from '@botpress/cognitive'
+import {
+  CognitiveMetadata,
+  CognitiveRequest,
+  CognitiveResponse,
+  CognitiveStreamChunk,
+  Model,
+} from '@botpress/cognitive'
 import { z } from '@bpinternal/zui'
 import { describe, expect, test, vi } from 'vitest'
 
 import { Chat, MessageDelta, MessageMetadata } from '../chat.js'
 import { DefaultComponents } from '../component.default.js'
 import { Component, RenderedComponent } from '../component.js'
-import { ListenExit } from '../context.js'
+import { Iteration, ListenExit } from '../context.js'
 import { createJsxComponent } from '../jsx.js'
 import { CognitiveError, ThinkSignal } from '../errors.js'
 import { Exit } from '../exit.js'
+import { ObjectInstance } from '../objects.js'
 import { Example } from '../example.js'
 import { ErrorExecutionResult, SuccessExecutionResult } from '../result.js'
 import { _CustomModelClient } from '../custom-client.js'
@@ -16,6 +23,20 @@ import { Tool } from '../tool.js'
 import { Transcript } from '../transcript.js'
 import { qwenProtocolFailures } from './fixtures/qwen-protocol-failures.js'
 import { executeContext } from './execute.js'
+import { MAX_RESULT_CHARS } from '../prompts/result-budget.js'
+import { getTokenizer } from '../utils.js'
+
+/**
+ * What a request adds after the model's last reply: the newest message and, between the first and last iterations,
+ * the execution state that follows it as its own message
+ */
+const latestPrompt = (iteration: Iteration) => {
+  const lastReply = iteration.messages.map((message) => message.role).lastIndexOf('assistant')
+  return iteration.messages
+    .slice(lastReply + 1)
+    .map((message) => String(message.content))
+    .join('\n')
+}
 
 const makeFakeModel = (model: string): Model => ({
   id: model,
@@ -863,6 +884,30 @@ await record({ token: "\u25a0end" })
     expect(prompts[3]).toContain('Iteration 3: code execution failed.')
   })
 
+  test('lists only the latest iterations one by one in the status and counts the earlier ones', async () => {
+    const done = new Exit({ name: 'done', description: 'Task completed' })
+    const result = await executeContext({
+      client: new ScriptedNonStreamingCognitive([
+        '■run\nreturn 1',
+        '■run\nthrow new Error("boom")',
+        '■run\nreturn 3',
+        '■run\nreturn 4',
+        '■run\nreturn 5',
+        '■run\nreturn 6',
+        '■run\nreturn 7',
+        '■next=done',
+      ]),
+      exits: [done],
+      options: { loop: 10 },
+    })
+    expect(result.isSuccess()).toBe(true)
+    const status = String(result.iterations[7]!.messages.at(-1)!.content)
+    expect(status).toContain('Iterations 1-2: shown in the conversation above (1 of them failed)')
+    expect(status).not.toContain('Iteration 1:')
+    expect(status).not.toContain('Iteration 2:')
+    for (const n of [3, 4, 5, 6, 7]) expect(status).toContain(`Iteration ${n}: code completed and returned control.`)
+  })
+
   test('marks delivered messages retracted by a stream restart in the next status', async () => {
     class RestartThenAnswer extends ScriptedRestartStreamingCognitive {
       private calls = 0
@@ -965,6 +1010,425 @@ await record({ token: "\u25a0end" })
     expect(result.iterations[0]!.messages.at(-1)!.content).toEqual(firstContent)
   })
 
+  test('sends the execution state as its own message only between the first and last iterations', async () => {
+    const done = new Exit({ name: 'done', description: 'Finish' })
+    const result = await executeContext({
+      client: new ScriptedNonStreamingCognitive(['■run\nreturn 1', '■run\nreturn 2', '■run\nreturn 3', '■next=done']),
+      exits: [done],
+      options: { loop: 4 },
+    })
+    expect(result.isSuccess()).toBe(true)
+    const isState = (content: unknown) => String(content).startsWith('<execution_status>')
+    const lastContents = result.iterations.map((iteration) => iteration.messages.at(-1)!.content)
+    // First and last: the state ends the latest message, where it reads as part of the task
+    for (const content of [lastContents[0], lastContents[3]]) {
+      expect(isState(content)).toBe(false)
+      expect(String(content)).toContain('<execution_status>')
+    }
+    // In between: the state is its own last message and the latest message before it is left as is
+    for (const iteration of [result.iterations[1]!, result.iterations[2]!]) {
+      expect(isState(iteration.messages.at(-1)!.content)).toBe(true)
+      expect(String(iteration.messages.at(-2)!.content)).not.toContain('<execution_status>')
+    }
+    // Only the newest state is ever sent
+    for (const iteration of result.iterations) {
+      expect(
+        iteration.messages.filter((message) => String(message.content).includes('<execution_status>'))
+      ).toHaveLength(1)
+    }
+  })
+
+  test('drops the previous execution state even when a hook copies the messages', async () => {
+    const done = new Exit({ name: 'done', description: 'Finish' })
+    const result = await executeContext({
+      client: new ScriptedNonStreamingCognitive(['■run\nreturn 1', '■run\nreturn 2', '■run\nreturn 3', '■next=done']),
+      exits: [done],
+      options: { loop: 4 },
+      onIterationStart: (iteration) => ({ messages: iteration.messages.map((message) => ({ ...message })) }),
+    })
+    expect(result.isSuccess()).toBe(true)
+    for (const iteration of result.iterations) {
+      expect(
+        iteration.messages.filter((message) => String(message.content).includes('<execution_status>'))
+      ).toHaveLength(1)
+    }
+  })
+
+  test('sends every earlier message unchanged in the next request between the first and last iterations', async () => {
+    const done = new Exit({ name: 'done', description: 'Finish' })
+    const result = await executeContext({
+      client: new ScriptedNonStreamingCognitive([
+        '■run\nreturn 1',
+        '■run\nreturn 2',
+        '■run\nreturn 3',
+        '■run\nreturn 4',
+        '■next=done',
+      ]),
+      exits: [done],
+      options: { loop: 5 },
+    })
+    expect(result.isSuccess()).toBe(true)
+    // Providers cache a prompt by its prefix, so everything before the state must reach the next request as it was sent
+    for (const index of [1, 2]) {
+      expect(String(result.iterations[index]!.messages.at(-1)!.content)).toMatch(/^<execution_status>/)
+      const sentBeforeState = result.iterations[index]!.messages.slice(0, -1)
+      const next = result.iterations[index + 1]!.messages
+      expect(next.slice(0, sentBeforeState.length)).toEqual(sentBeforeState)
+    }
+  })
+
+  describe('■next written before the code it follows returned data', () => {
+    const makeQuery = (onCall: () => void = () => {}) =>
+      new Tool({
+        name: 'query',
+        output: z.array(z.object({ id: z.number() })),
+        handler: async () => {
+          onCall()
+          return [{ id: 42 }]
+        },
+      })
+    const answerExit = () => new Exit({ name: 'done', description: 'Finish', schema: z.object({ answer: z.string() }) })
+
+    test('holds the exit back for one response so the model can check its fields', async () => {
+      const onExit = vi.fn()
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive([
+          '■run\nconst rows = await query()\n■next=done {"answer":"rows"}',
+          '■next=done {"answer":"42"}',
+        ]),
+        tools: [makeQuery()],
+        exits: [answerExit()],
+        options: { loop: 3 },
+        onExit,
+      })
+      expect(result.isSuccess()).toBe(true)
+      expect(result.iterations).toHaveLength(2)
+      expect(result.iterations[0]!.status.type).toBe('thinking_requested')
+      expect(result.isSuccess() && result.output).toEqual({ answer: '42' })
+      expect(onExit).toHaveBeenCalledTimes(1)
+      const followUp = latestPrompt(result.iterations[1]!)
+      expect(followUp).toContain('■next=done exit was NOT applied because its fields were written before this code ran')
+      expect(followUp).toContain('42')
+    })
+
+    test('applies the exit right away when the tools only confirm a write', async () => {
+      const move = new Tool({
+        name: 'move',
+        input: z.object({ source: z.string(), destination: z.string() }),
+        output: z.object({ source: z.string(), destination: z.string(), moved: z.boolean() }),
+        handler: async ({ source, destination }) => ({ source, destination, moved: true }),
+      })
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive([
+          '■run\nawait move({ source: "./a.jpg", destination: "./largest.jpg" })\n■next=done {"answer":"renamed"}',
+        ]),
+        tools: [move],
+        exits: [answerExit()],
+        options: { loop: 3 },
+      })
+      expect(result.isSuccess()).toBe(true)
+      expect(result.iterations).toHaveLength(1)
+      expect(result.isSuccess() && result.output).toEqual({ answer: 'renamed' })
+    })
+
+    test('holds the exit back when a read returns a flat record of short values', async () => {
+      const weather = new Tool({
+        name: 'getWeather',
+        input: z.object({ city: z.string() }),
+        output: z.object({ temperature: z.number(), condition: z.string() }),
+        handler: async () => ({ temperature: 12, condition: 'rain' }),
+      })
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive([
+          '■run\nawait getWeather({ city: "Paris" })\n■next=done {"answer":"sunny"}',
+          '■next=done {"answer":"rain"}',
+        ]),
+        tools: [weather],
+        exits: [answerExit()],
+        options: { loop: 3 },
+      })
+      expect(result.iterations[0]!.status).toMatchObject({ thinking_requested: { heldExit: 'done' } })
+      expect(result.isSuccess() && result.output).toEqual({ answer: 'rain' })
+    })
+
+    test('holds the exit back when a tool returns a single scalar', async () => {
+      const count = new Tool({ name: 'count', output: z.number(), handler: async () => 42 })
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive([
+          '■run\nconst n = await count()\n■next=done {"answer":"7"}',
+          '■next=done {"answer":"42"}',
+        ]),
+        tools: [count],
+        exits: [answerExit()],
+        options: { loop: 3 },
+      })
+      expect(result.isSuccess() && result.output).toEqual({ answer: '42' })
+      expect(result.iterations[0]!.status).toMatchObject({ thinking_requested: { heldExit: 'done' } })
+    })
+
+    test('still ends a chat turn on ■next=listen and sends the message once', async () => {
+      const { chat, messages } = makeChat()
+      let saves = 0
+      const save = new Tool({
+        name: 'save',
+        output: z.object({ ok: z.boolean() }),
+        handler: async () => {
+          saves++
+          return { ok: true }
+        },
+      })
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive([
+          '■send=message\nSaving it now.\n■run\nconst r = await save()\n■next=listen',
+        ]),
+        chat,
+        tools: [save],
+        options: { loop: 3 },
+      })
+      expect(result.isSuccess()).toBe(true)
+      expect(result.iterations).toHaveLength(1)
+      expect(saves).toBe(1)
+      expect(messages.filter((message) => message.text.includes('Saving it now.'))).toHaveLength(1)
+    })
+
+    test('applies the exit when only one generation is allowed', async () => {
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive(['■run\nconst rows = await query()\n■next=done {"answer":"rows"}']),
+        tools: [makeQuery()],
+        exits: [answerExit()],
+        options: { loop: 1 },
+      })
+      expect(result.isSuccess()).toBe(true)
+      expect(result.iterations).toHaveLength(1)
+      expect(result.isSuccess() && result.output).toEqual({ answer: 'rows' })
+    })
+
+    test('shows the tool outputs of the code, even when assigned inside a block', async () => {
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive([
+          '■run\nif (true) {\n  const rows = await query()\n}\n■next=done {"answer":"rows"}',
+          '■next=done {"answer":"42"}',
+        ]),
+        tools: [makeQuery()],
+        exits: [answerExit()],
+        options: { loop: 3 },
+      })
+      expect(result.isSuccess()).toBe(true)
+      expect(result.iterations[0]!.status).toMatchObject({ thinking_requested: { heldExit: 'done' } })
+      const followUp = latestPrompt(result.iterations[1]!)
+      expect(followUp).toContain('Verify each field against the tool results below')
+      const toolCalls = followUp.slice(followUp.indexOf('Tool calls made by this code'))
+      expect(toolCalls).toContain('"query"')
+      expect(toolCalls).toContain('[{"id":42}]')
+    })
+
+    test('keeps the tool outputs of a held-back exit short when a tool returns a large page', async () => {
+      const page = `<html>${'<li>product</li>'.repeat(20_000)}</html>`
+      const snapshot = new Tool({ name: 'snapshot', output: z.string(), handler: async () => page })
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive([
+          '■run\nconst html = await snapshot()\n■next=done {"answer":"html"}',
+          '■next=done {"answer":"42"}',
+        ]),
+        tools: [snapshot],
+        exits: [answerExit()],
+        options: { loop: 3 },
+      })
+      expect(result.isSuccess()).toBe(true)
+      const followUp = latestPrompt(result.iterations[1]!)
+      const toolCalls = followUp.slice(followUp.indexOf('Tool calls made by this code'))
+      expect(toolCalls).toContain('"snapshot"')
+      expect(toolCalls.length).toBeLessThan(6_000)
+    })
+
+    test('keeps an unassigned tool output readable past its preview', async () => {
+      const filler = 'filler line\n'.repeat(1_000)
+      const report = `${filler}total: 9876\n${filler}`
+      const fetchReport = new Tool({ name: 'fetchReport', output: z.string(), handler: async () => report })
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive([
+          '■run\nawait fetchReport()\nconst checked = true\n■next=done {"answer":"unknown"}',
+          '■run\nreturn lastResult[0].output.match(/total: (\\d+)/)[1]',
+          '■next=done {"answer":"9876"}',
+        ]),
+        tools: [fetchReport],
+        exits: [answerExit()],
+        options: { loop: 4 },
+      })
+      const followUp = latestPrompt(result.iterations[1]!)
+      expect(followUp).not.toContain('total: 9876')
+      expect(followUp).toContain('the full calls are in the variable `lastResult`')
+      expect(result.iterations[1]!.status).toMatchObject({ thinking_requested: { variables: '9876' } })
+      expect(result.isSuccess() && result.output).toEqual({ answer: '9876' })
+    })
+  })
+
+  describe('code results larger than the result budget', () => {
+    const rows = Array.from({ length: 3_000 }, (_, i) => ({ id: i, text: `row ${i} ${'x'.repeat(60)}` }))
+    const fetchAll = new Tool({
+      name: 'fetchAll',
+      output: z.array(z.object({ id: z.number(), text: z.string() })),
+      handler: async () => rows,
+    })
+    const done = () => new Exit({ name: 'done', description: 'Finish' })
+
+    test('caps a result larger than the default budget and keeps the full value in lastResult', async () => {
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive([
+          '■run\nreturn await fetchAll()',
+          '■run\nreturn lastResult.length',
+          '■next=done',
+        ]),
+        tools: [fetchAll],
+        exits: [done()],
+        options: { loop: 4 },
+      })
+      expect(result.isSuccess()).toBe(true)
+      const [first, second] = result.iterations
+      expect(first!.status).toMatchObject({ thinking_requested: { fullValueVariable: 'lastResult' } })
+      const prompt = latestPrompt(second!)
+      expect(prompt).toMatch(/\[truncated: showing \d+ of \d+ chars\. The full value is in the variable `lastResult`/)
+      expect(prompt).not.toContain(rows.at(-1)!.text)
+      expect(prompt.length).toBeLessThan(MAX_RESULT_CHARS + 10_000)
+      expect(second!.status).toMatchObject({ thinking_requested: { variables: 3_000 } })
+    })
+
+    test('keeps a lastResult the code declared and saves the large result under another name', async () => {
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive([
+          '■run\nconst lastResult = { ticketId: "42" }\nreturn await fetchAll()',
+          '■run\nreturn { ticketId: lastResult.ticketId, rows: lastResult2.length }',
+          '■next=done',
+        ]),
+        tools: [fetchAll],
+        exits: [done()],
+        options: { loop: 4 },
+      })
+      expect(result.isSuccess()).toBe(true)
+      const [first, second] = result.iterations
+      expect(first!.status).toMatchObject({ thinking_requested: { fullValueVariable: 'lastResult2' } })
+      expect(latestPrompt(second!)).toContain('The full value is in the variable `lastResult2`')
+      expect(second!.status).toMatchObject({ thinking_requested: { variables: { ticketId: '42', rows: 3_000 } } })
+    })
+
+    test('skips names used by tools, tool aliases and objects', async () => {
+      const lastResult2 = new Tool({ name: 'lastResult2', output: z.string(), handler: async () => 'tool' })
+      const aliased = new Tool({
+        name: 'other',
+        aliases: ['lastResult3'],
+        output: z.string(),
+        handler: async () => 'alias',
+      })
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive([
+          '■run\nconst lastResult = { ticketId: "42" }\nreturn await fetchAll()',
+          '■run\nreturn { ticketId: lastResult.ticketId, rows: lastResult5.length }',
+          '■next=done',
+        ]),
+        tools: [fetchAll, lastResult2, aliased],
+        objects: [new ObjectInstance({ name: 'lastResult4' })],
+        exits: [done()],
+        options: { loop: 4 },
+      })
+      expect(result.isSuccess()).toBe(true)
+      const [first, second] = result.iterations
+      expect(first!.status).toMatchObject({ thinking_requested: { fullValueVariable: 'lastResult5' } })
+      expect(second!.status).toMatchObject({ thinking_requested: { variables: { ticketId: '42', rows: 3_000 } } })
+    })
+
+    test('reuses its own lastResult for the next large result', async () => {
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive([
+          '■run\nreturn await fetchAll()',
+          '■run\nreturn await fetchAll()',
+          '■next=done',
+        ]),
+        tools: [fetchAll],
+        exits: [done()],
+        options: { loop: 4 },
+      })
+      expect(result.isSuccess()).toBe(true)
+      for (const iteration of result.iterations.slice(0, 2)) {
+        expect(iteration.status).toMatchObject({ thinking_requested: { fullValueVariable: 'lastResult' } })
+      }
+    })
+
+    test('does not define lastResult when the result fits', async () => {
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive([
+          '■run\nreturn [1, 2]',
+          '■run\nreturn typeof lastResult',
+          '■next=done',
+        ]),
+        exits: [done()],
+        options: { loop: 4 },
+      })
+      expect(result.isSuccess()).toBe(true)
+      expect(result.iterations[0]!.status).not.toMatchObject({
+        thinking_requested: { fullValueVariable: 'lastResult' },
+      })
+      expect(result.iterations[1]!.status).toMatchObject({ thinking_requested: { variables: 'undefined' } })
+    })
+  })
+
+  describe('code results larger than options.maxResultChars', () => {
+    // About 54K chars rendered: over the 20K limit used below, under the default
+    const rows = Array.from({ length: 600 }, (_, i) => ({ id: i, text: `row ${i} ${'x'.repeat(60)}` }))
+    const fetchAll = new Tool({
+      name: 'fetchAll',
+      output: z.array(z.object({ id: z.number(), text: z.string() })),
+      handler: async () => rows,
+    })
+    const done = () => new Exit({ name: 'done', description: 'Finish' })
+
+    test('shows a preview and keeps the full value in lastResult for the next code run', async () => {
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive([
+          '■run\nreturn await fetchAll()',
+          '■run\nreturn { count: lastResult.length, last: lastResult[lastResult.length - 1].text }',
+          '■next=done',
+        ]),
+        tools: [fetchAll],
+        exits: [done()],
+        options: { loop: 4, maxResultChars: 20_000 },
+      })
+      expect(result.isSuccess()).toBe(true)
+      const [first, second] = result.iterations
+      expect(first!.status).toMatchObject({ thinking_requested: { fullValueVariable: 'lastResult' } })
+      const prompt = latestPrompt(second!)
+      expect(prompt).toMatch(/\[truncated: showing \d+ of \d+ chars\. The full value is in the variable `lastResult`/)
+      expect(prompt).not.toContain(rows.at(-1)!.text)
+      expect(prompt.length).toBeLessThan(30_000)
+      expect(second!.status).toMatchObject({
+        thinking_requested: { variables: { count: 600, last: rows.at(-1)!.text } },
+      })
+    })
+
+    test('shows the same result whole with the default limit', async () => {
+      const result = await executeContext({
+        client: new ScriptedNonStreamingCognitive(['■run\nreturn await fetchAll()', '■next=done']),
+        tools: [fetchAll],
+        exits: [done()],
+        options: { loop: 3 },
+      })
+      expect(result.isSuccess()).toBe(true)
+      expect(result.iterations[0]!.status).not.toMatchObject({
+        thinking_requested: { fullValueVariable: 'lastResult' },
+      })
+      expect(latestPrompt(result.iterations[1]!)).toContain(rows.at(-1)!.text)
+    })
+
+    test('rejects a maxResultChars that is not a positive number', async () => {
+      await expect(
+        executeContext({
+          client: new ScriptedNonStreamingCognitive(['■next=done']),
+          exits: [done()],
+          options: { loop: 2, maxResultChars: 0 },
+        })
+      ).rejects.toThrow('Invalid maxResultChars')
+    })
+  })
+
   test('marks the first response as final when only one generation is allowed', async () => {
     const done = new Exit({ name: 'done', description: 'Finish' })
     const result = await executeContext({
@@ -999,14 +1463,12 @@ await record({ token: "\u25a0end" })
     })
     expect(result.isSuccess()).toBe(true)
     expect(result.iterations[0]!.variables.ids).toEqual([1, 2])
-    const recovery = String(result.iterations[1]!.messages.at(-1)!.content)
+    const recovery = latestPrompt(result.iterations[1]!)
     expect(recovery).toContain('blocked-1')
     expect(recovery).toContain('blocked-2')
     expect(recovery).toContain('Variables preserved')
     expect(recovery).toContain('Actual tool calls so far (including failed calls): {"failOperation":2}')
-    expect(String(result.iterations[1]!.messages.at(-1)!.content)).toContain(
-      'failOperation: failed or paused; failOperation: failed or paused'
-    )
+    expect(recovery).toContain('failOperation: failed or paused; failOperation: failed or paused')
     expect(result.iterations[1]!.status.type).toBe('thinking_requested')
   })
 
@@ -1032,14 +1494,14 @@ await record({ token: "\u25a0end" })
     })
     expect(result.isSuccess()).toBe(true)
     expect(attempts).toBe(2)
-    const pause = String(result.iterations[1]!.messages.at(-1)!.content)
+    const pause = latestPrompt(result.iterations[1]!)
     expect(pause).toContain('A tool paused code execution')
     expect(pause).toContain('operation: paused for attention')
     expect(pause).not.toContain('operation: succeeded')
     expect(pause).toContain('Actual tool calls so far (including failed calls): {"operation":1}')
     expect(pause).not.toContain('The code execution completed')
     expect(pause).toContain('call that tool again')
-    expect(String(result.iterations[2]!.messages.at(-1)!.content)).toContain('The code execution completed')
+    expect(latestPrompt(result.iterations[2]!)).toContain('The code execution completed')
   })
 
   test('aborting from an iteration hook prevents further tool calls', async () => {
@@ -2081,6 +2543,173 @@ await record({ token: "\u25a0end" })
     // the effective limit is min(override, model max)
     expect(unbounded.limit).toBe(128_000)
     expect(capped.limit).toBe(10_000)
+  })
+
+  test('older tool results are truncated when later ones no longer fit', async () => {
+    const pages = ['FIRST', 'SECOND', 'THIRD', 'FOURTH'].map(
+      (name) => `${name} PAGE\n${'row of page content\n'.repeat(2_000)}`
+    )
+    let call = 0
+    const readPage = new Tool({ name: 'readPage', output: z.string(), handler: async () => pages[call++]! })
+    const done = new Exit({ name: 'done', description: 'Task completed' })
+    const client = new ScriptedCognitive([...pages.map(() => '■run\nreturn await readPage()'), '■next=done'])
+
+    const result = await executeContext({
+      client,
+      exits: [done],
+      tools: [readPage],
+      instructions: 'Read every page.',
+      options: { loop: pages.length + 1, maxTokens: 30_000 },
+    })
+
+    expect(result).toBeInstanceOf(SuccessExecutionResult)
+    const lastSent = result.iterations.at(-1)!.messages.map((message) => String(message.content))
+    const rowsShown = (name: string) =>
+      (lastSent.find((content) => content.includes(`${name} PAGE`)) ?? '').split('row of page content').length - 1
+    // The oldest page shrinks too, so the newest one isn't the only one cut
+    expect(rowsShown('FIRST')).toBeGreaterThan(0)
+    expect(rowsShown('FIRST')).toBeLessThan(2_000)
+    expect(rowsShown('FOURTH')).toBeGreaterThan(0)
+    expect(rowsShown('FOURTH')).toBeGreaterThanOrEqual(rowsShown('FIRST') - 100)
+  })
+
+  test('older messages removed by onIterationStart stay removed in later iterations', async () => {
+    const done = new Exit({ name: 'done', description: 'Task completed' })
+    const client = new ScriptedCognitive([
+      '■run\nreturn "REMOVE-ME"',
+      '■run\nreturn "first kept"',
+      '■run\nreturn "second kept"',
+      '■next=done',
+    ])
+
+    const result = await executeContext({
+      client,
+      exits: [done],
+      options: { loop: 4 },
+      onIterationStart: (iteration) =>
+        iteration.id.endsWith('_3')
+          ? { messages: iteration.messages.filter((message) => !String(message.content).includes('REMOVE-ME')) }
+          : undefined,
+    })
+
+    expect(result).toBeInstanceOf(SuccessExecutionResult)
+    const [, , third, fourth] = result.iterations.map((iteration) => JSON.stringify(iteration.messages))
+    expect(third).toContain('first kept')
+    expect(third).not.toContain('REMOVE-ME')
+    expect(fourth).toContain('second kept')
+    expect(fourth).not.toContain('REMOVE-ME')
+  })
+
+  test('the prompt budget follows how the provider counts tokens', async () => {
+    // A provider that counts 1.5 tokens for each local token, like Claude
+    class ClaudeLikeCognitive extends ScriptedCognitive {
+      public sent: number[] = []
+      public override async generateText(input?: CognitiveRequest): Promise<CognitiveResponse> {
+        const local = (input?.messages ?? []).reduce(
+          (sum, message) => sum + getTokenizer().count(typeof message.content === 'string' ? message.content : ''),
+          0
+        )
+        const inputTokens = Math.ceil(local * 1.5)
+        this.sent.push(inputTokens)
+        const response = await super.generateText()
+        return { ...response, metadata: { ...response.metadata, usage: { ...response.metadata.usage, inputTokens } } }
+      }
+    }
+    const pages = Array.from({ length: 5 }, (_, index) => `PAGE ${index}\n${'row of page content\n'.repeat(2_000)}`)
+    let call = 0
+    const readPage = new Tool({ name: 'readPage', output: z.string(), handler: async () => pages[call++] ?? '' })
+    const done = new Exit({ name: 'done', description: 'Task completed' })
+    const client = new ClaudeLikeCognitive([...pages.map(() => '■run\nreturn await readPage()'), '■next=done'])
+
+    const result = await executeContext({
+      client,
+      exits: [done],
+      tools: [readPage],
+      options: { loop: pages.length + 1, maxTokens: 40_000 },
+    })
+
+    expect(result).toBeInstanceOf(SuccessExecutionResult)
+    // Once the first request is measured, no request goes over the window by the provider's count
+    expect(Math.max(...client.sent.slice(1))).toBeLessThanOrEqual(40_000)
+  })
+
+  test('a request whose usage was only estimated keeps the measured ratio', async () => {
+    // Streams like Claude (1.5 tokens per local token); the 4th reply keeps writing after ■end, so its usage is estimated
+    class ClaudeLikeStreamingCognitive extends ScriptedCognitive {
+      public sent: number[] = []
+      public async *generateTextStream(input?: CognitiveRequest): AsyncGenerator<CognitiveStreamChunk, void, unknown> {
+        const local = (input?.messages ?? []).reduce(
+          (sum, message) => sum + getTokenizer().count(typeof message.content === 'string' ? message.content : ''),
+          0
+        )
+        const inputTokens = Math.ceil(local * 1.5)
+        this.sent.push(inputTokens)
+        yield { output: this._nextContent(), created: Date.now() }
+        if (this.sent.length === 4) {
+          yield { output: 'x'.repeat(3_000), created: Date.now() }
+          return
+        }
+        const metadata = makeFakeMetadata()
+        yield {
+          created: Date.now(),
+          finished: true,
+          metadata: { ...metadata, usage: { ...metadata.usage, inputTokens } },
+        }
+      }
+    }
+    const pages = Array.from({ length: 6 }, (_, index) => `PAGE ${index}\n${'row of page content\n'.repeat(2_000)}`)
+    let call = 0
+    const readPage = new Tool({ name: 'readPage', output: z.string(), handler: async () => pages[call++] ?? '' })
+    const done = new Exit({ name: 'done', description: 'Task completed' })
+    const client = new ClaudeLikeStreamingCognitive([...pages.map(() => '■run\nreturn await readPage()'), '■next=done'])
+
+    const result = await executeContext({
+      client,
+      exits: [done],
+      tools: [readPage],
+      options: { loop: pages.length + 1, maxTokens: 40_000 },
+    })
+
+    expect(result).toBeInstanceOf(SuccessExecutionResult)
+    expect(result.iterations[3]!.providerTokenRatio).toBeUndefined()
+    expect(Math.max(...client.sent.slice(1))).toBeLessThanOrEqual(40_000)
+  })
+
+  test('a model switch does not apply the previous model ratio', async () => {
+    // Counts 1.5 tokens per local token for the Claude-like model and 1 for the OpenAI-like one
+    class TwoProviderCognitive extends ScriptedCognitive {
+      public sent: { model: string; inputTokens: number }[] = []
+      public override async generateText(input?: CognitiveRequest): Promise<CognitiveResponse> {
+        const local = (input?.messages ?? []).reduce(
+          (sum, message) => sum + getTokenizer().count(typeof message.content === 'string' ? message.content : ''),
+          0
+        )
+        const model = String(input?.model)
+        const inputTokens = Math.ceil(local * (model.startsWith('anthropic:') ? 1.5 : 1))
+        this.sent.push({ model, inputTokens })
+        const response = await super.generateText()
+        return { ...response, metadata: { ...response.metadata, usage: { ...response.metadata.usage, inputTokens } } }
+      }
+    }
+    const pages = Array.from({ length: 6 }, (_, index) => `PAGE ${index}\n${'row of page content\n'.repeat(2_000)}`)
+    let call = 0
+    const readPage = new Tool({ name: 'readPage', output: z.string(), handler: async () => pages[call++] ?? '' })
+    const done = new Exit({ name: 'done', description: 'Task completed' })
+    const client = new TwoProviderCognitive([...pages.map(() => '■run\nreturn await readPage()'), '■next=done'])
+
+    const result = await executeContext({
+      client,
+      model: (ctx) => (ctx.iterations.length < 5 ? 'anthropic:claude-like' : 'openai:gpt-like'),
+      exits: [done],
+      tools: [readPage],
+      options: { loop: pages.length + 1, maxTokens: 40_000 },
+    })
+
+    expect(result).toBeInstanceOf(SuccessExecutionResult)
+    const firstOpenAi = client.sent.find((request) => request.model.startsWith('openai:'))
+    // The Claude ratio would cut this request to about 21k tokens; OpenAI's own budget allows about 36k
+    expect(firstOpenAi?.inputTokens).toBeGreaterThan(30_000)
+    expect(Math.max(...client.sent.map((request) => request.inputTokens))).toBeLessThanOrEqual(40_000)
   })
 
   test('a maxTokens too small to fit the prompt fails fast instead of looping', async () => {

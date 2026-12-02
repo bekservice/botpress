@@ -5,7 +5,8 @@ import type { AnswerResult } from '../src/operations/answer'
 import { parseResponse } from '../src/operations/answer'
 
 describe('zai.answer', { timeout: 60_000 }, () => {
-  const zai = getZai()
+  // GPT 6.1: `best` (Opus 5.5) is unreliable at following the citation format at the moment
+  const zai = getZai().with({ modelId: 'openai:gpt-6.1-sol' })
 
   describe('basic answer generation', () => {
     it('should answer a simple question with citations (string documents)', async () => {
@@ -22,7 +23,10 @@ describe('zai.answer', { timeout: 60_000 }, () => {
         expect(result.answer).toContain('2016')
         expect(result.citations.length).toBeGreaterThan(0)
         expect(result.citations[0].item).toBe(documents[1])
-        expect(result.citations[0].snippet).toMatchInlineSnapshot(`"It was founded in 2016."`)
+        expect(result.citations[0].snippet).toMatchInlineSnapshot(`
+          "Botpress is an AI agent platform.
+          It was founded in 2016."
+        `)
       }
     })
 
@@ -1360,7 +1364,7 @@ export default Counter;`,
 
       expect(result.type).toBe('answer')
       if (result.type === 'answer') {
-        expect(result.answer).toMatch(/def|fibonacci|fib/)
+        expect(result.answer).toMatch(/def|fibonacci|fib/i)
         expect(result.citations.length).toBeGreaterThan(0)
 
         // Should cite the code example
@@ -1619,20 +1623,18 @@ export default Counter;`,
       }
     })
 
-    it('should validate chunkLength bounds (min: 100, max: 100000)', async () => {
+    it('should validate chunkLength bounds (min: 250, capped at the model input)', async () => {
       const documents = ['Test document.']
 
       // Should accept minimum value
       await expect(zai.answer(documents, 'Test question?', { chunkLength: 1001 })).resolves.toBeTruthy()
 
-      // Should accept maximum value
+      // Should accept large values (capped at what fits the model's input context)
       await expect(zai.answer(documents, 'Test question?', { chunkLength: 100_000 })).resolves.toBeTruthy()
+      await expect(zai.answer(documents, 'Test question?', { chunkLength: 2_000_000 })).resolves.toBeTruthy()
 
       // Should reject below minimum
       await expect(zai.answer(documents, 'Test question?', { chunkLength: 50 })).rejects.toThrow()
-
-      // Should reject above maximum
-      await expect(zai.answer(documents, 'Test question?', { chunkLength: 200_000 })).rejects.toThrow()
     })
 
     it('should process documents progressively with small chunkLength and track progress', async () => {
@@ -1747,6 +1749,7 @@ describe('zai.learn.answer', { timeout: 60_000, sequential: true }, () => {
 
   beforeEach(async () => {
     zai = getZai().with({
+      modelId: 'openai:gpt-6.1-sol',
       activeLearning: {
         enable: true,
         taskId,

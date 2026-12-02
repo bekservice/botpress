@@ -334,6 +334,14 @@ describe('Inspect Array', () => {
     `)
   })
 
+  it('counts unique items in large arrays quickly', () => {
+    const rows = Array.from({ length: 20_000 }, (_v, i) => ({ id: i % 10_000, name: `row${i % 10_000}` }))
+    const start = Date.now()
+    const output = inspect(rows, 'rows', OPTIONS)
+    expect(Date.now() - start).toBeLessThan(5_000)
+    expect(output).toContain('Unique Items:    10000')
+  })
+
   it('empty array', () => {
     const items: unknown = []
     expect(inspect(items, 'emptyArr', OPTIONS)).toMatchInlineSnapshot(`
@@ -833,5 +841,46 @@ describe('inspection safety', () => {
     const output = inspect({ first: shared, second: shared }, undefined, { tokens: 200 })
     expect(output).not.toContain('Circular')
     expect(output.match(/order-42/g)).toHaveLength(2)
+  })
+})
+
+describe('Inspect preview limits', () => {
+  const value = { title: 'Report', rows: Array.from({ length: 30 }, (_, i) => i), body: 'b'.repeat(500) }
+
+  it('ignores the limits unless they are provided', () => {
+    expect(inspect(value, 'report', { tokens: 100_000, maxStringLength: Infinity })).toBe(inspect(value, 'report'))
+  })
+
+  it('clips nested strings, lists fewer array items and prints nested values on one line', () => {
+    expect(inspect(value, 'report', { tokens: 100_000, maxStringLength: 10, maxArrayItems: 3, compact: true }))
+      .toMatchInlineSnapshot(`
+      "// const report: object
+
+      // Analysis Summary
+      --------------
+      Total Entries:   3
+      Keys:            <array> '[\\"title\\",\\"rows\\",\\"body\\"]'
+      Popular Types:   <object> {"'string'":2}
+      Unique Values:   3
+      Nil Values:      0
+      Memory Usage:    617B
+      // Object Preview (truncated)
+      --------------
+      {
+        "title": "Report",
+        "rows": [0, 1, 2, ... (27 more items)],
+        "body": "bbbbbbbbbb" ... <truncated>
+      }"
+    `)
+  })
+
+  it('lists at most maxArrayItems items of a long array but summarizes all of them', () => {
+    const items = Array.from({ length: 100 }, (_, i) => ({ id: i, text: 't'.repeat(50) }))
+    const output = inspect(items, 'items', { tokens: 100_000, maxStringLength: 20, maxArrayItems: 5 })
+    expect(output).toContain('Total Items:     100')
+    expect(output).toContain('[4]')
+    expect(output).not.toContain('[5]')
+    expect(output).toContain('... (95 more items)')
+    expect(output).toMatch(/\[0\] +<object> \{"'id'":0,"'text'":"t* \.\.\. <truncated>/)
   })
 })

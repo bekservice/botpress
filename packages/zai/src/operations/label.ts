@@ -8,6 +8,7 @@ import { Response } from '../response'
 import { getTokenizer } from '../tokenizer'
 import { fastHash, stringify, takeUntilTokens } from '../utils'
 import { Zai } from '../zai'
+import { classifyYesNo, CONFIDENT_NO, CONFIDENT_YES, fitsClassifier, mapUnique, percent, sumUsage } from './classifier'
 import { PROMPT_INPUT_BUFFER } from './constants'
 
 type Label = keyof typeof LABELS
@@ -49,9 +50,8 @@ const _Options = z.object({
   chunkLength: z
     .number()
     .min(100)
-    .max(100_000)
     .optional()
-    .describe('The maximum number of tokens per chunk')
+    .describe("The maximum number of tokens per chunk (capped at what fits the model's input context)")
     .default(16_000),
 })
 
@@ -218,21 +218,58 @@ declare module '@botpress/zai' {
   }
 }
 
-const parseLabel = (label: string): Label => {
-  label = label.toUpperCase().replace(/\s+/g, '_').replace(/_{2,}/g, '_').trim()
-  if (label.includes('ABSOLUTELY') && label.includes('NOT')) {
+const parseLabel = (label: string): Label | null => {
+  label = label
+    .toUpperCase()
+    .replace(/[\s-]+/g, '_')
+    .replace(/_{2,}/g, '_')
+    .replace(/^_|_$/g, '')
+  const isNo = label.includes('NOT') || label === 'NO' || label.endsWith('_NO')
+  if (label.includes('ABSOLUTELY') && isNo) {
     return LABELS.ABSOLUTELY_NOT
-  } else if (label.includes('NOT')) {
+  } else if (isNo) {
     return LABELS.PROBABLY_NOT
   } else if (label.includes('AMBIGUOUS')) {
     return LABELS.AMBIGUOUS
-  }
-  if (label.includes('YES')) {
-    return LABELS.PROBABLY_YES
   } else if (label.includes('ABSOLUTELY') && label.includes('YES')) {
     return LABELS.ABSOLUTELY_YES
+  } else if (label.includes('YES')) {
+    return LABELS.PROBABLY_YES
   }
-  return LABELS.AMBIGUOUS
+  return null
+}
+
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const LABEL_WORDS = '(?:ABSOLUTELY|PROBABLY)[ _-]?(?:NOT|YES|NO)|AMBIGUOUS|YES|NO'
+
+/** Finds `■key:【explanation】:LABEL■` for one key; tolerates multi-line explanations, spaces and a missing closing ■ */
+const matchLabel = (text: string, key: string): { explanation: string; label: Label } | null => {
+  const k = escapeRegExp(key)
+  const strict = text.match(
+    new RegExp(`■\\s*${k}\\s*:\\s*【([\\s\\S]*?)】\\s*:\\s*([A-Za-z_ -]+?)\\s*(?:■|\\n|$)`, 'i')
+  )
+  const loose = strict ?? text.match(new RegExp(`■\\s*${k}\\s*:([^■]*?)[:\\s]\\s*(${LABEL_WORDS})\\s*(?:■|\\n|$)`, 'i'))
+  if (!loose) {
+    return null
+  }
+  const label = parseLabel(loose[2]!)
+  if (!label) {
+    return null
+  }
+  const explanation = loose[1]!
+    .trim()
+    .replace(/^【|】$/g, '')
+    .trim()
+  return { explanation, label }
+}
+
+/** Absolutely when the classifier is confident, probably otherwise (only with `priority: 'speed'`) */
+const confidentLabel = (value: boolean, pYes: number): Label => {
+  const confident = pYes >= CONFIDENT_YES || pYes <= CONFIDENT_NO
+  if (value) {
+    return confident ? LABELS.ABSOLUTELY_YES : LABELS.PROBABLY_YES
+  }
+  return confident ? LABELS.ABSOLUTELY_NOT : LABELS.PROBABLY_NOT
 }
 
 const getConfidence = (label: Label) => {
@@ -264,6 +301,11 @@ const label = async <T extends string>(
   ctx.controller.signal.throwIfAborted()
   const options = _Options.parse(_options ?? {}) as unknown as Options<T>
   const labels = _Labels.parse(_labels) as Labels<T>
+
+  if (!Object.keys(labels).length) {
+    return {} as { [K in T]: { explanation: string; value: boolean; confidence: number } }
+  }
+
   const tokenizer = await getTokenizer()
   const model = await ctx.getModel()
 
@@ -315,6 +357,7 @@ const label = async <T extends string>(
       taskId,
       input: inputAsString,
       instructions: options.instructions ?? '',
+      labels,
     })
   )
 
@@ -372,6 +415,75 @@ const label = async <T extends string>(
     return convertToAnswer(exactMatch.output)
   }
 
+  // One yes/no classification per label, in parallel. The classifier cannot learn from examples: with expert
+  // examples the LLM (which reads them) decides. Labels the classifier is not confident about (or could not
+  // classify) go to the LLM.
+  const keys = Object.keys(labels) as T[]
+  const classified = {} as { [K in T]: { explanation: string; label: Label } }
+  let classifierUsage = sumUsage([])
+  let llmKeys: T[] = keys
+
+  if (
+    ctx.usesClassifier &&
+    !examples.length &&
+    keys.every((key) => fitsClassifier(inputAsString, labels[key], options.instructions))
+  ) {
+    const answers = await mapUnique(keys, (key) =>
+      classifyYesNo(ctx, {
+        input: inputAsString,
+        question: labels[key as T],
+        instructions: options.instructions,
+        model: ctx.classifier,
+        priority: ctx.priority,
+      })
+    )
+    classifierUsage = sumUsage(answers)
+
+    llmKeys = []
+    keys.forEach((key, i) => {
+      const answer = answers[i]
+      if (!answer || answer.value === null) {
+        llmKeys.push(key)
+        return
+      }
+      classified[key] = {
+        label: confidentLabel(answer.value, answer.pYes),
+        explanation: `Classifier ${answer.model}: ${percent(answer.pYes)} probability that the answer is yes.`,
+      }
+    })
+  }
+
+  const saveExample = async (
+    output: { [K in T]: { explanation: string; label: Label } },
+    meta: { cost: { input: number; output: number }; latency: number; tokens: { input: number; output: number } },
+    model: string
+  ) => {
+    if (taskId && ctx.adapter && !ctx.controller.signal.aborted) {
+      await ctx.adapter.saveExample({
+        key: Key,
+        taskType,
+        taskId,
+        instructions: options.instructions ?? '',
+        metadata: { cost: meta.cost, latency: meta.latency, model, tokens: meta.tokens },
+        input: inputAsString,
+        output,
+      })
+    }
+  }
+
+  if (!llmKeys.length) {
+    await saveExample(
+      classified,
+      {
+        cost: { input: classifierUsage.cost, output: 0 },
+        latency: classifierUsage.latency,
+        tokens: classifierUsage.tokens,
+      },
+      classifierUsage.model
+    )
+    return convertToAnswer(classified)
+  }
+
   const allExamples = takeUntilTokens(
     examples,
     CHUNK_EXAMPLES_MAX_TOKENS,
@@ -411,7 +523,7 @@ ${END}
     ])
     .flat()
 
-  const format = Object.keys(labels)
+  const format = llmKeys
     .map((key) => {
       return `
 ■${key}:【explanation (where "explanation" is answering the question "${labels[key]}")】:x■ (where x is ${ALL_LABELS})
@@ -435,7 +547,7 @@ ${format}
 ${END}
 \`\`\`
 
-${options.instructions}
+${options.instructions ?? ''}
 
 ===
 You should consider the Expert Examples below to help you make your decision.
@@ -470,55 +582,43 @@ The Expert Examples are there to help you make your decision. They have been pro
 For example, you can say: "According to Expert Example #1, ..."`.trim(),
       },
     ],
-    transform: (text) =>
-      Object.keys(labels).reduce((acc, key) => {
-        const match = text.match(new RegExp(`■${key}:【(.+)】:(\\w{2,})■`, 'i'))
+    transform: (text) => {
+      const output = text ?? ''
+      const mapping = {} as { [K in T]: { explanation: string; label: Label } }
+      const missing: string[] = []
+      for (const key of llmKeys) {
+        const match = matchLabel(output, key)
         if (match) {
-          const explanation = match[1].trim()
-          const label = parseLabel(match[2])
-          acc[key] = {
-            explanation,
-            label,
-          }
+          mapping[key] = match
         } else {
-          acc[key] = {
-            explanation: '',
-            label: LABELS.AMBIGUOUS,
-          }
+          missing.push(key)
         }
-        return acc
-      }, {}) as {
-        [K in T]: {
-          explanation: string
-          label: Label
-        }
-      },
+      }
+      if (missing.length) {
+        // Defaulting to AMBIGUOUS would silently answer "false"; the error goes back to the model instead
+        throw new Error(
+          `Missing or invalid answer for label(s): ${missing.join(', ')}. Answer every label on its own line with the format ■label:【explanation】:x■ where x is one of ${ALL_LABELS}, then ${END}`
+        )
+      }
+      return mapping
+    },
   })
 
-  if (taskId && ctx.adapter && !ctx.controller.signal.aborted) {
-    await ctx.adapter.saveExample({
-      key: Key,
-      taskType,
-      taskId,
-      instructions: options.instructions ?? '',
-      metadata: {
-        cost: {
-          input: meta.cost.input,
-          output: meta.cost.output,
-        },
-        latency: meta.latency,
-        model: ctx.modelName,
-        tokens: {
-          input: meta.tokens.input,
-          output: meta.tokens.output,
-        },
+  const merged = { ...classified, ...extracted }
+  await saveExample(
+    merged,
+    {
+      cost: { input: meta.cost.input + classifierUsage.cost, output: meta.cost.output },
+      latency: meta.latency + classifierUsage.latency,
+      tokens: {
+        input: meta.tokens.input + classifierUsage.tokens.input,
+        output: meta.tokens.output + classifierUsage.tokens.output,
       },
-      input: inputAsString,
-      output: extracted,
-    })
-  }
+    },
+    ctx.modelName
+  )
 
-  return convertToAnswer(extracted)
+  return convertToAnswer(merged)
 }
 
 Zai.prototype.label = function <T extends string>(
@@ -536,15 +636,7 @@ Zai.prototype.label = function <T extends string>(
   },
   { [K in T]: boolean }
 > {
-  const context = new ZaiContext({
-    client: this.client,
-    modelId: this.Model,
-    taskId: this.taskId,
-    taskType: 'zai.label',
-    adapter: this.adapter,
-    memoizer: this._resolveMemoizer(),
-    metadata: this.metadata,
-  })
+  const context = this._context('zai.label')
 
   return new Response<
     {

@@ -1,6 +1,15 @@
-import { Cognitive, Model, CognitiveMetadata, CognitiveRequest, CognitiveResponse } from '@botpress/cognitive'
-import { Adapter } from './adapters/adapter'
+import {
+  Cognitive,
+  Model,
+  CognitiveMetadata,
+  CognitiveRequest,
+  CognitiveResponse,
+  ClassifyRequest,
+  ClassifyResponse,
+} from '@botpress/cognitive'
+import { Adapter, type GetExamplesProps } from './adapters/adapter'
 import { EventEmitter } from './emitter'
+import { type ClassifierOption, type Priority, DEFAULT_CLASSIFIER, DEFAULT_PRIORITY } from './operations/classifier'
 import { fastHash } from './utils'
 import type { Memoizer, ZaiMetadata } from './zai'
 
@@ -13,17 +22,45 @@ type Meta = {
   tokens: { input: number; output: number }
 }
 
-const toMeta = (metadata: CognitiveMetadata): Meta => ({
-  cached: metadata.cached ?? false,
-  model: { integration: metadata.provider, model: metadata.model ?? '' },
-  latency: metadata.latency ?? 0,
-  cost: { input: metadata.usage.inputCost, output: metadata.usage.outputCost },
-  tokens: { input: metadata.usage.inputTokens, output: metadata.usage.outputTokens },
+const toMeta = (metadata: CognitiveMetadata | undefined): Meta => ({
+  cached: metadata?.cached ?? false,
+  model: {
+    integration: metadata?.provider ?? '',
+    model: metadata?.model ?? '',
+  },
+  latency: metadata?.latency ?? 0,
+  cost: {
+    input: metadata?.usage?.inputCost ?? 0,
+    output: metadata?.usage?.outputCost ?? 0,
+  },
+  tokens: {
+    input: metadata?.usage?.inputTokens ?? 0,
+    output: metadata?.usage?.outputTokens ?? 0,
+  },
 })
+
+const errorMessage = (error: unknown): string => {
+  if (error instanceof Error) {
+    return error.message
+  }
+  if (typeof error === 'string') {
+    return error
+  }
+  try {
+    return JSON.stringify(error) ?? String(error)
+  } catch {
+    return String(error)
+  }
+}
 
 type GenerateContentProps<T> = Omit<CognitiveRequest, 'model'> & {
   maxRetries?: number
   transform?: (text: string | undefined, response: CognitiveResponse) => T
+  /**
+   * Bump when `transform`'s output shape changes, so a memoizer never replays a result saved in the old shape
+   * (part of the memo key only when set, so existing keys are unchanged)
+   */
+  memoVersion?: number
 }
 
 export type ZaiContextProps = {
@@ -35,6 +72,14 @@ export type ZaiContextProps = {
   source?: CognitiveRequest['meta']
   memoizer?: Memoizer
   metadata?: ZaiMetadata
+  /** Reasoning effort applied to every LLM call of the operation (overrides the operation's own default) */
+  reasoningEffort?: CognitiveRequest['reasoningEffort']
+  /** Service tier of every LLM call of the operation (default: `fast` with priority `speed`, `standard` otherwise) */
+  serviceTier?: 'fast' | 'standard'
+  /** Cognitive classification API model(s) used by operations that support it */
+  classifier?: ClassifierOption
+  /** Speed/accuracy trade-off of operations that can use the classification API */
+  priority?: Priority
 }
 
 /**
@@ -112,6 +157,10 @@ export class ZaiContext {
   public adapter?: Adapter
   public source?: CognitiveRequest['meta']
   public metadata?: ZaiMetadata
+  public reasoningEffort?: CognitiveRequest['reasoningEffort']
+  public serviceTier: 'fast' | 'standard'
+  public classifier?: ClassifierOption
+  public priority: Priority
 
   private _eventEmitter: EventEmitter<ContextEvents>
   private _memoizer: Memoizer
@@ -129,6 +178,10 @@ export class ZaiContext {
     this.source = props.source
     this.metadata = props.metadata
     this.taskType = props.taskType
+    this.reasoningEffort = props.reasoningEffort
+    this.priority = props.priority ?? DEFAULT_PRIORITY
+    this.serviceTier = props.serviceTier ?? (this.priority === 'speed' ? 'fast' : 'standard')
+    this.classifier = props.classifier ?? DEFAULT_CLASSIFIER
     this._memoizer = props.memoizer ?? ZaiContext._noopMemoizer
     this._eventEmitter = new EventEmitter<ContextEvents>()
 
@@ -140,13 +193,23 @@ export class ZaiContext {
     this._client.on('response', (_req, res) => {
       this._totalResponses++
 
-      if (res.metadata.cached) {
+      const metadata = res?.metadata
+
+      if (!metadata) {
+        // nothing to account for
+      } else if ('cached' in metadata && metadata.cached) {
         this._totalCachedResponses++
-      } else if ('usage' in res.metadata) {
-        this._inputTokens += res.metadata.usage.inputTokens || 0
-        this._outputTokens += res.metadata.usage.outputTokens || 0
-        this._inputCost += res.metadata.usage.inputCost || 0
-        this._outputCost += res.metadata.usage.outputCost || 0
+      } else if ('usage' in metadata && metadata.usage) {
+        this._inputTokens += metadata.usage.inputTokens || 0
+        this._outputTokens += metadata.usage.outputTokens || 0
+
+        if ('inputCost' in metadata.usage) {
+          this._inputCost += metadata.usage.inputCost || 0
+          this._outputCost += metadata.usage.outputCost || 0
+        } else if ('cost' in metadata && typeof metadata.cost === 'number') {
+          // Classification responses only report a total cost
+          this._inputCost += metadata.cost || 0
+        }
       }
 
       this._eventEmitter.emit('update', this.usage)
@@ -182,13 +245,26 @@ export class ZaiContext {
 
   public async generateContent<Out = string>(
     props: GenerateContentProps<Out>
-  ): Promise<{ meta: Meta; output: CognitiveResponse; text: string | undefined; extracted: Out }> {
+  ): Promise<{
+    meta: Meta
+    output: CognitiveResponse
+    text: string | undefined
+    extracted: Out
+  }> {
+    if (this.reasoningEffort) {
+      props = { ...props, reasoningEffort: this.reasoningEffort }
+    }
     const memoKey = `zai:memo:${this.taskType}:${this.taskId || 'default'}:${fastHash(
       JSON.stringify({
+        model: this.modelId,
         s: props.systemPrompt,
-        m: props.messages?.map((m) => ('content' in m ? m.content : '')),
+        m: props.messages?.map((m) => [m.role, 'content' in m ? m.content : '']),
         st: props.stopSequences,
         mt: props.maxTokens,
+        t: props.temperature,
+        rf: props.responseFormat,
+        re: props.reasoningEffort,
+        ...(props.memoVersion ? { v: props.memoVersion } : {}),
       })
     )}`
 
@@ -197,17 +273,31 @@ export class ZaiContext {
 
   private async _generateContentInner<Out = string>(
     props: GenerateContentProps<Out>
-  ): Promise<{ meta: Meta; output: CognitiveResponse; text: string | undefined; extracted: Out }> {
+  ): Promise<{
+    meta: Meta
+    output: CognitiveResponse
+    text: string | undefined
+    extracted: Out
+  }> {
     const maxRetries = Math.max(props.maxRetries ?? 3, 0)
-    const { maxRetries: _mr, transform, ...request } = props
-    let lastError: Error | null = null
+    const { maxRetries: _mr, transform, memoVersion: _mv, ...request } = props
+    let lastError: unknown = undefined
     const messages = [...(props.messages || [])]
 
-    for (let attempt = 0; attempt <= maxRetries && !this.controller.signal.aborted; attempt++) {
-      try {
-        const response = await this._client.generateText(
+    // Aborted before (or while) setting up the operation: surface the abort reason, never `null`
+    this.controller.signal.throwIfAborted()
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      this.controller.signal.throwIfAborted()
+
+      // Errors thrown by the request itself (auth, bad request, context too long, network…) are not
+      // something the model can fix: Cognitive already retries transient failures, so rethrow as-is.
+      const response = await this._client
+        .generateText(
           {
             ...request,
+            // The tier does not change the answer, so it stays out of the memo key
+            ...(this.serviceTier === 'fast' ? { options: { serviceTier: 'fast' as const, ...request.options } } : {}),
             messages,
             model: this.modelId,
             meta: {
@@ -219,45 +309,99 @@ export class ZaiContext {
           },
           { signal: this.controller.signal }
         )
-
-        if (this.controller.signal.aborted) {
-          throw this.controller.signal.reason
-        }
-
-        const str = response.output
-        let output: Out
-
-        messages.push({
-          role: 'assistant',
-          content: str || '<Invalid output, no content provided>',
+        .catch((error: unknown) => {
+          this.controller.signal.throwIfAborted()
+          throw error
         })
 
-        if (!transform) {
-          output = str as Out
-        } else {
-          output = transform(str, response)
+      this.controller.signal.throwIfAborted()
+
+      const str = response.output
+      messages.push({
+        role: 'assistant',
+        content: str || '<Invalid output, no content provided>',
+      })
+
+      try {
+        const output = transform ? transform(str, response) : (str as Out)
+        return {
+          meta: toMeta(response.metadata),
+          output: response,
+          text: str,
+          extracted: output,
         }
+      } catch (error: unknown) {
+        this.controller.signal.throwIfAborted()
 
-        return { meta: toMeta(response.metadata), output: response, text: str, extracted: output }
-      } catch (error) {
-        if (this.controller.signal.aborted) {
-          throw this.controller.signal.reason
-        }
-
-        lastError = error as Error
-
+        // Only output problems (parsing/validation in `transform`) are retried, with the error fed back to the model
+        lastError = error
         if (attempt === maxRetries) {
-          throw lastError
+          break
         }
 
         messages.push({
           role: 'user',
-          content: `ERROR PARSING OUTPUT\n\n${lastError.message}.\n\nPlease return a valid response addressing the error above.`,
+          content: `ERROR PARSING OUTPUT\n\n${errorMessage(error)}.\n\nPlease return a valid response addressing the error above.`,
         })
       }
     }
 
-    throw lastError
+    throw lastError ?? new Error('Failed to generate a valid response')
+  }
+
+  /** Calls the Cognitive classification API, memoized like generateContent and bound to the operation's abort signal */
+  public async classify(request: Omit<ClassifyRequest, 'meta'>): Promise<ClassifyResponse> {
+    const memoKey = `zai:memo:${this.taskType}:${this.taskId || 'default'}:classify:${fastHash(JSON.stringify(request))}`
+    return this._memoizer.run(memoKey, async () => {
+      this.controller.signal.throwIfAborted()
+      const response = await this._client
+        .classify(
+          {
+            ...request,
+            meta: {
+              integrationName: 'zai',
+              promptCategory: `zai:${this.taskType}`,
+              promptSource: `zai:${this.taskType}:${this.taskId ?? 'default'}`,
+              metadata: this.metadata,
+            },
+          },
+          { signal: this.controller.signal }
+        )
+        .catch((error: unknown) => {
+          this.controller.signal.throwIfAborted()
+          throw error
+        })
+      this.controller.signal.throwIfAborted()
+      return response
+    })
+  }
+
+  private _examples = new Map<string, Promise<unknown>>()
+
+  /**
+   * adapter.getExamples, deduplicated within the operation: the classifier's "are there learned examples?" probe
+   * and the LLM path's lookup for the same input share one Tables query.
+   */
+  public getExamples<TInput, TOutput>(props: GetExamplesProps<TInput>) {
+    if (!this.adapter) {
+      throw new Error('No adapter configured')
+    }
+    const key = JSON.stringify([props.taskType, props.taskId, props.input])
+    let pending = this._examples.get(key)
+    if (pending === undefined) {
+      // A failed lookup is not cached, so a later caller can retry it
+      pending = this.adapter.getExamples<TInput, TOutput>(props).catch((error: unknown) => {
+        this._examples.delete(key)
+        throw error
+      })
+      this._examples.set(key, pending)
+    }
+    return pending as ReturnType<typeof this.adapter.getExamples<TInput, TOutput>>
+  }
+
+  /** Whether the operation may use the classification API (any priority but `accuracy`) */
+  public get usesClassifier(): boolean {
+    return this.priority !== 'accuracy'
   }
 
   public get elapsedTime(): number {
